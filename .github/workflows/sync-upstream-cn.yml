@@ -1,0 +1,42 @@
+name: Sync upstream 2.5.x releases
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream-cn
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'ParticleG/TwintailLauncher-CN' && github.ref == 'refs/heads/cn'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Merge the latest stable patch
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream=$(gh api repos/TwintailTeam/TwintailLauncher/releases/latest --jq .tag_name)
+          bash .github/scripts/merge-upstream-cn.sh "$upstream"
+
+      # GITHUB_TOKEN cannot trigger a release workflow by creating a release.
+      # Dispatch on the tag so only that run can access the aur environment.
+      - name: Push the merge and start the Arch build
+        if: steps.sync.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          git push --atomic origin HEAD:refs/heads/cn "HEAD:refs/tags/$TAG"
+          gh workflow run aur-publish-cn.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG" -f publish=true

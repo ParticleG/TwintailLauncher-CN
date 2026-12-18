@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build and check without publishing (ttl-vX.Y.Z-cn.N)
+        description: Tag to build and check (ttl-vX.Y.Z-cn.N)
         required: true
         type: string
+      publish:
+        description: Publish after a successful build (requires running on the matching CN tag)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,11 +32,22 @@ jobs:
     timeout-minutes: 120
     outputs:
       pkgver: ${{ steps.render.outputs.pkgver }}
+      artifact: twintaillauncher-cn-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: Require the matching tag for automatic releases
+        if: inputs.publish
+        env:
+          EXPECTED_REF: refs/tags/${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_REF" != "$EXPECTED_REF" || ! $TAG =~ ^ttl-v2\.5\.[0-9]+-cn\.1$ ]]; then
+            echo '::error::Publish only from the matching 2.5.x CN release tag.'
+            exit 1
+          fi
+
       - name: Check out the release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
       # pkgver 2.5.3.cn.1 maps to tag ttl-v2.5.3-cn.1; the upstream part must
@@ -60,6 +75,8 @@ jobs:
           curl -fsSL -o "$source" "https://github.com/$REPOSITORY/archive/refs/tags/$TAG.tar.gz"
           sha256=$(sha256sum "$source" | cut -d' ' -f1)
           sed -e "s/@PKGVER@/$pkgver/" -e "s/@SHA256@/$sha256/" packaging/aur/PKGBUILD.in > aur/PKGBUILD
+          # The build container can write to /pkg. Never publish a modified recipe.
+          cp aur/PKGBUILD "$RUNNER_TEMP/PKGBUILD"
           printf 'pkgver=%s\n' "$pkgver" >>"$GITHUB_OUTPUT"
 
       # libappindicator-gtk3 is only in the AUR and is not needed to compile,
@@ -88,6 +105,9 @@ jobs:
               done
             '
 
+      - name: Check the recipe before handing it to the publisher
+        run: cmp "$RUNNER_TEMP/PKGBUILD" aur/PKGBUILD
+
       - name: Upload PKGBUILD and package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -99,12 +119,39 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Release the tested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/cn" --jq .object.sha) != "$GITHUB_SHA" ]]; then
+            echo '::error::cn moved since the sync. Review before publishing.'
+            exit 1
+          fi
+          upstream=${TAG%-cn.*}
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "TwintailLauncher-CN ${TAG#ttl-v}" --notes-file - <<EOF
+          Based on TwintailLauncher [$upstream](https://github.com/TwintailTeam/TwintailLauncher/releases/tag/$upstream).
+
+          Install or upgrade [twintaillauncher-cn](https://aur.archlinux.org/packages/twintaillauncher-cn) from the AUR.
+          EOF
+
   publish:
     name: Publish to AUR
-    needs: build
-    # Manual runs only validate the package; publishing happens for releases,
-    # and a failed publish is retried by re-running this job.
-    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [build, release]
+    # User-published releases skip the release job. Manual builds remain build-only by default.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'release' && !github.event.release.prerelease))
     runs-on: ubuntu-latest
     # The AUR key is a secret of the aur environment, which only allows this
     # fork's release tags; workflows inherited from upstream cannot read it.
@@ -114,7 +161,7 @@ jobs:
       - name: Download the built PKGBUILD
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: twintaillauncher-cn-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.artifact }}
           path: aur
 
       - name: Publish to AUR
